@@ -292,5 +292,42 @@ class DisplayStackTests(unittest.TestCase):
             self.assertEqual(self._scan(root), [])
 
 
+class MuteTests(unittest.TestCase):
+    LISTING = '''Sink Input #1067
+\t\tapplication.name = "Waydroid"
+\t\tMute: no
+
+Sink Input #1070
+\t\tapplication.name = "Firefox"
+\t\tMute: no
+'''
+
+    def test_only_the_waydroid_stream_is_muted(self):
+        calls = []
+
+        def fake_run(args, timeout=15, check=True, env=None):
+            calls.append(args)
+            return self.LISTING if args[:3] == ['pactl', 'list', 'sink-inputs'] else ''
+
+        with patch.object(toolbox, 'run', fake_run):
+            result = toolbox.mute_waydroid()
+
+        self.assertEqual(result['muted'], ['1067'])
+        self.assertEqual([a for a in calls if a[0] == 'pactl' and a[1].startswith('set-')],
+                         [['pactl', 'set-sink-input-mute', '1067', '1']])
+
+    def test_a_missing_stream_is_reported_not_forced(self):
+        with patch.object(toolbox, 'run', lambda *a, **k: 'Sink Input #1\n\t\tapplication.name = "Firefox"\n'):
+            result = toolbox.mute_waydroid()
+        self.assertEqual(result['muted'], [])
+
+    def test_pactl_failure_does_not_break_game_start(self):
+        def boom(*args, **kwargs):
+            raise RuntimeError('no pactl')
+
+        with patch.object(toolbox, 'run', boom):
+            self.assertEqual(toolbox.mute_waydroid()['muted'], [])
+
+
 if __name__ == '__main__':
     unittest.main()

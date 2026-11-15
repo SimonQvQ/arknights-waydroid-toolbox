@@ -82,6 +82,40 @@ ARKNIGHTS_TOOLBOX_BACKEND="$PWD/backend/toolbox.py" flutter run -d linux
 
 先手动确认 HUD、MAA 和连接测试成功，再在工具箱启用截图增强及 Linux 定时。HUD 启动脚本首次启动会停止已有 Waydroid 会话以切换显示环境；定时准备检测到其他 Waydroid 显示会话时会先停止它，再通过 HUD 重新拉起 `waydroid-mangoapp`。
 
+## 分辨率与 DPI
+
+截图兼容层按 **1280x720** 定长读取帧（每帧 3686400 字节），MAA 的模板也是按这个尺寸截的。容器里改过 `wm size`／`wm density` 之后，抓帧会持续报「截图格式错误」，即使 adb 截图看起来完全正常。
+
+注意物理值和覆盖值不是一回事 —— `wm size` 的 `Override size` 才是被改坏的那个：
+
+```console
+$ adb shell wm size; adb shell wm density
+Physical size: 1280x720
+Override size: 720x720      # ← 这行出现就说明被改过
+Physical density: 180
+```
+
+恢复用 `reset` 而不是 `set` 回原值，这样连 `settings` 里的持久化项一起清掉：
+
+```console
+$ adb shell wm size reset
+$ adb shell wm density reset
+```
+
+改完再确认 `Override size` 这一行**消失**（只剩 `Physical size`），并且截屏尺寸是 1280x720。`density` 的正确值是 180，不需要动。
+
+## 启动时自动静音
+
+游戏声音很大，而定时任务是在无人值守时跑的，所以 `toolbox.py game-start` 每次都会先把 Waydroid 的音频流静音。它按 `application.name = "Waydroid"` 匹配 `pactl` 的 sink-input，只静音这一条流，不会碰宿主上其它程序，也不会改 sink 的全局音量：
+
+```console
+$ pactl list sink-inputs | grep -A1 'Sink Input #'
+Sink Input #1067
+	application.name = "Waydroid"
+```
+
+找不到流时（Waydroid 还没出声）静音会被跳过并如实返回，不会报错；`pactl` 本身不可用也不会让启动失败。
+
 ## 截图兼容层的原理和范围
 
 [`capture/`](capture/) 是独立实现，不包含 MuMu 的专有 DLL。winegcc 构建的 Winelib DLL 实现 MAA 已有的部分 MuMu SDK ABI，经当前用户专用 Unix socket 请求原生服务即时读取内层 Weston 的 X11 窗口。MAA 从自己的连接设置加载它；不替换 MAA.exe、MaaCore.dll 或修改资源文件。输入同样经这条路径，落到宿主的 `input tap`／`input swipe`／`input keyevent`。

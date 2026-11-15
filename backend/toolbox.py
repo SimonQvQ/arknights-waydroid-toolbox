@@ -315,17 +315,49 @@ def launch(command, name, env=None):
     return unit
 
 
+def mute_waydroid():
+    """Silence Waydroid's own playback stream, leaving every other app alone.
+
+    The game is loud and runs unattended, so each start should come up silent.
+    Waydroid publishes a single stream named "Waydroid"; muting by application
+    name rather than sink index means it also catches the stream when it is
+    recreated on a later start.
+    """
+    muted = []
+    try:
+        listing = run(['pactl', 'list', 'sink-inputs'], timeout=10)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError):
+        return {'muted': muted, 'message': 'pactl 不可用，跳过静音'}
+    index = None
+    for line in listing.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('Sink Input #'):
+            index = stripped.split('#', 1)[1]
+        elif index and 'application.name = "Waydroid"' in stripped:
+            try:
+                run(['pactl', 'set-sink-input-mute', index, '1'], timeout=10)
+                muted.append(index)
+            except (RuntimeError, subprocess.TimeoutExpired, OSError):
+                pass
+            index = None
+    if not muted:
+        return {'muted': muted, 'message': '未找到 Waydroid 音频流'}
+    return {'muted': muted, 'message': f'已静音 Waydroid 音频流 {",".join(muted)}'}
+
+
 def game_start(focus=True):
+    # A muted start keeps an unattended queue from blasting the room.
+    audio = mute_waydroid()
     # Avoid invoking the launcher again: its second-instance behavior changes focus.
     window = next((w for w in niri_windows() if w.get('app_id') == 'gamescope' and 'Weston Compositor' in w.get('title', '')), None)
     if window:
         if focus:
             run(['niri', 'msg', 'action', 'focus-window', '--id', str(window['id'])])
-        return {'message': 'Waydroid HUD 已运行'}
+        return {'message': 'Waydroid HUD 已运行', 'audio': audio}
     launcher = Path(settings()['hud_launcher'])
     if not launcher.is_file():
         raise RuntimeError(f'找不到启动器：{launcher}')
-    return {'message': '正在启动明日方舟与 HUD', 'unit': launch([str(launcher)], 'waydroid')}
+    return {'message': '正在启动明日方舟与 HUD', 'unit': launch([str(launcher)], 'waydroid'), 'audio': audio}
 
 
 def maa_start(focus=True):
