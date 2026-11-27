@@ -295,3 +295,13 @@ IgnorePkg = mesa lib32-mesa opencl-mesa lib32-opencl-mesa vulkan-intel lib32-vul
 2. 清掉残留的 `dnsmasq`（`192.168.240.1: address already in use` 就是它）。
 3. 用 **`waydroid session start`**，不要用 `container start`。会话启动才会走完整的 overlay 挂载；`container start` 只拉起容器管理进程，rootfs 会是空的（只剩 `proc/` 和 `sys/`）。
 4. 用 `getprop sys.boot_completed` 等 `1`，不要相信 `adb devices` —— 容器没起来时它照样会列出一个 `offline`/幽灵条目。
+
+### 停止也要等 HUD 退场
+
+`waydroid session stop` 只是请容器停，真正拉起容器的是 HUD 那个 transient unit。
+它不跟着退，紧接着的 `game-start` 就会撞上一个正在拆自己的旧单元：旧进程
+以 `status=247` 死在半路，新单元还没走到 `Starting waydroid session` 就没了，
+于是 `waydroid status` 停在 STOPPED、rootfs 只剩 `proc` 和 `sys` 两项。
+
+`game-stop` 现在会把 HUD unit 一并停掉并等它们消失，返回值里带 `hud_stopped`。
+`game-start` 开头那道等待保留，用来兜住被强行打断的停止。
