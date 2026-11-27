@@ -448,3 +448,39 @@ class HudExitWaitTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class GameStopTests(unittest.TestCase):
+    """game-stop 必须连 HUD unit 一起停，否则下一次 start 会撞上半死的旧单元。"""
+
+    def test_stops_every_hud_unit(self):
+        calls = []
+        with patch.object(toolbox, 'hud_units', return_value=['a.service', 'b.service']), \
+             patch.object(toolbox, 'run',
+                               side_effect=lambda cmd, **kw: calls.append(cmd)), \
+             patch.object(toolbox, 'wait_for_hud_exit', return_value=True):
+            result = toolbox.game_stop()
+        stopped = [c[-1] for c in calls if c[:3] == ['systemctl', '--user', 'stop']]
+        self.assertEqual(stopped, ['a.service', 'b.service'])
+        self.assertTrue(result['hud_stopped'])
+
+    def test_reports_when_a_unit_will_not_die(self):
+        with patch.object(toolbox, 'hud_units', return_value=['a.service']), \
+             patch.object(toolbox, 'run', return_value=''), \
+             patch.object(toolbox, 'wait_for_hud_exit', return_value=False):
+            self.assertFalse(toolbox.game_stop()['hud_stopped'])
+
+    def test_still_stops_the_session_first(self):
+        calls = []
+        with patch.object(toolbox, 'hud_units', return_value=[]), \
+             patch.object(toolbox, 'run',
+                               side_effect=lambda cmd, **kw: calls.append(cmd) or ''), \
+             patch.object(toolbox, 'wait_for_hud_exit', return_value=True):
+            toolbox.game_stop()
+        self.assertEqual(calls[0], ['waydroid', 'session', 'stop'])
+
+    def test_no_units_left_is_success(self):
+        with patch.object(toolbox, 'hud_units', return_value=[]), \
+             patch.object(toolbox, 'run', return_value=''), \
+             patch.object(toolbox, 'wait_for_hud_exit', return_value=True) as wait:
+            self.assertTrue(toolbox.game_stop()['hud_stopped'])
+        wait.assert_called_once()

@@ -487,6 +487,29 @@ def wait_for_hud_exit(timeout=45):
     return False
 
 
+
+def stop_hud_units(timeout=45):
+    """Stop the HUD units and wait for them to actually go away.
+
+    `waydroid session stop` only asks the container to stop. The HUD unit that
+    launched it keeps weston and its wrapper alive, so a following start races
+    a still-running unit: the old one is killed mid-teardown and the new one
+    dies before it can bring the session up. Stopping the units here makes
+    `game-stop` mean what it says.
+    """
+    names = hud_units()
+    for name in names:
+        run(['systemctl', '--user', 'stop', name], check=False)
+    return wait_for_hud_exit(timeout)
+
+
+def game_stop():
+    """Stop the session *and* the HUD that wraps it."""
+    message = run(['waydroid', 'session', 'stop'], timeout=40) or 'Waydroid 已停止'
+    stopped = stop_hud_units()
+    return {'message': message, 'hud_stopped': stopped}
+
+
 def game_start(focus=True):
     # A previous stop may still be tearing its HUD unit down. Starting into that
     # window kills the old unit mid-teardown and the new one never comes up.
@@ -1014,7 +1037,7 @@ def main():
                    'scheduler-on': lambda: scheduler_enable(True), 'scheduler-off': lambda: scheduler_enable(False),
                    'sync': sync_schedule, 'prepare': lambda: prepare(a.slot, a.dry_run),
                    'remind': lambda: remind(a.slot),
-                   'game-stop': lambda: {'message': run(['waydroid', 'session', 'stop'], timeout=40) or 'Waydroid 已停止'},
+                   'game-stop': lambda: game_stop(),
                    'logs': lambda: {'text': run(['journalctl', '--user', '-u', PREFIX+'*', '-u', 'waydroid-mumu-capture.service', '-n', '60', '--no-pager'], check=False)},
                    'config-folder': lambda: {'unit': launch(['xdg-open', str(Path(settings()['maa_dir'])/'config')], 'folder')},
                    'overlay-health': lambda: {**overlay_health(), 'repair_commands': overlay_repair_commands()}}
