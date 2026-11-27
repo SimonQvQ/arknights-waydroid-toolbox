@@ -329,5 +329,59 @@ Sink Input #1070
             self.assertEqual(toolbox.mute_waydroid()['muted'], [])
 
 
+class OverlayTests(unittest.TestCase):
+    """The overlay carries libhoudini.so; losing it shows up as a black screen."""
+
+    def test_missing_overlay_source_reports_no_houdini(self):
+        with patch.object(toolbox.Path, 'exists', lambda self: False), \
+             patch.object(toolbox, 'run', lambda *a, **k: ''):
+            health = toolbox.overlay_health()
+        self.assertFalse(health['houdini'])
+        self.assertIn('overlay', health['message'])
+
+    def test_source_present_but_not_mounted_is_not_healthy(self):
+        # The vendor image ships no libhoudini.so, so an unmounted overlay means
+        # the translator is unreachable even though the host-side file exists.
+        with patch.object(toolbox.Path, 'exists', lambda self: True), \
+             patch.object(toolbox, 'run', lambda *a, **k: ''):
+            health = toolbox.overlay_health()
+        self.assertFalse(health['houdini'])
+        self.assertEqual(health['overlay_mounts'], 0)
+
+    def test_mounted_overlay_reports_healthy(self):
+        mounts = 'overlay on /var/lib/waydroid/rootfs type overlay (rw)\n' \
+                 'overlay on /var/lib/waydroid/rootfs/vendor type overlay (ro)'
+        with patch.object(toolbox.Path, 'exists', lambda self: True), \
+             patch.object(toolbox, 'run', lambda *a, **k: mounts):
+            health = toolbox.overlay_health()
+        self.assertTrue(health['houdini'])
+        self.assertEqual(health['overlay_mounts'], 2)
+
+    def test_disabled_mount_overlays_is_reported(self):
+        with patch.object(toolbox.Path, 'exists', lambda self: True), \
+             patch.object(toolbox.Path, 'read_text', lambda self: 'mount_overlays = False\n'), \
+             patch.object(toolbox, 'run', lambda *a, **k: ''):
+            health = toolbox.overlay_health()
+        self.assertFalse(health['mount_overlays'])
+        self.assertFalse(health['houdini'])
+
+    def test_repair_commands_cover_both_parts_and_restart(self):
+        commands = ' '.join(toolbox.overlay_repair_commands())
+        for expected in ('trusted.overlay.origin', 'overlay_rw/system',
+                         'overlay_rw/vendor', 'overlay_work/system',
+                         'overlay_work/vendor', 'mount_overlays', 'session stop'):
+            self.assertIn(expected, commands)
+
+    def test_game_start_refuses_without_houdini(self):
+        broken = {'houdini': False, 'mount_overlays': True, 'overlay_mounts': 0,
+                  'source_present': True, 'message': 'x'}
+        with patch.object(toolbox, 'mute_waydroid', lambda: {'muted': [], 'message': ''}), \
+             patch.object(toolbox, 'overlay_health', lambda: broken), \
+             patch.object(toolbox, 'niri_windows', lambda: []):
+            with self.assertRaises(RuntimeError) as caught:
+                toolbox.game_start()
+        self.assertIn('libhoudini', str(caught.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

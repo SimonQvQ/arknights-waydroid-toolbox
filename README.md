@@ -165,6 +165,51 @@ sudo pacman -Rns arknights-waydroid-toolbox-bin
 
 启动成功仅表示当时连接正常，不表示之后 MAA 游戏任务完成。排查时要同时查看 Android watchdog/ANR、MAA 日志和 systemd 日志，并覆盖后台等待与窗口焦点切换。
 
+## 启动后黑屏：overlay 未挂载，缺少 Houdini
+
+游戏一启动就黑屏、没有任何弹窗时，先确认容器里到底有没有 ARM 转译层：
+
+```console
+$ python3 backend/toolbox.py overlay-health
+{"houdini": true, "mount_overlays": true, "overlay_mounts": 2, ...}
+```
+
+`houdini` 为 `false` 就是这次的问题。此时 `logcat` 里是这条崩溃：
+
+```text
+UnsatisfiedLinkError: dlopen failed: ".../lib/arm64/libtersafe2.so"
+is for EM_AARCH64 (183) instead of EM_X86_64 (62)
+```
+
+游戏进程是 x86_64，却加载了 arm64 的 `libtersafe2.so`。这类库只有经过 Houdini
+才会被转译；`/system/lib64/libhoudini.so` 并不在 vendor 镜像里，而是由
+`/var/lib/waydroid/overlay` 叠加上去。overlay 挂载失败时，Waydroid 的
+`images.py` 会**静默**把 `waydroid.cfg` 里的 `mount_overlays` 改回 `False`，
+之后每次启动都没有 Houdini，表现就是黑屏。
+
+挂载失败的真正原因是上一次中断的会话留下的 overlayfs 元数据：`overlay_rw/*`
+上的 `trusted.overlay.origin` 指向已失效的文件句柄（`failed to verify upper
+root origin`，ESTALE），以及 `overlay_work/*` 里 `index/` 缓存的旧 inode
+（`failed to verify index dir 'upper' xattr`）。清掉这两样即可恢复，**不需要**
+用 `index=off` 削弱挂载：
+
+```console
+$ python3 backend/toolbox.py overlay-health   # 先看 repair_commands
+$ sudo sed -i 's/^mount_overlays = False/mount_overlays = True/' /var/lib/waydroid/waydroid.cfg
+$ sudo setfattr -x trusted.overlay.origin /var/lib/waydroid/overlay_rw/system
+$ sudo setfattr -x trusted.overlay.uuid   /var/lib/waydroid/overlay_rw/system
+$ sudo setfattr -x trusted.overlay.origin /var/lib/waydroid/overlay_rw/vendor
+$ sudo setfattr -x trusted.overlay.uuid   /var/lib/waydroid/overlay_rw/vendor
+$ sudo rm -rf /var/lib/waydroid/overlay_work/system /var/lib/waydroid/overlay_work/vendor
+$ sudo mkdir -p /var/lib/waydroid/overlay_work/system /var/lib/waydroid/overlay_work/vendor
+$ waydroid session stop && waydroid session start
+```
+
+`game-start` 现在会在启动前做这项检查，缺 Houdini 时直接报错并给出上面这些命令，
+不再把故障丢成黑屏。另外，卡住的 `waydroid container start` 属于 root 进程，
+普通 `kill` 无效，要用 `sudo kill -9`；它残留时会占住会话，让新启动一直停在
+`Session: STOPPED`。
+
 ## Mesa 26.2.6 的 i915 dma-buf 死锁
 
 2026-11-08 的 `mesa 26.2.5-1 → 26.2.6-1` 升级会让 `gamescope --backend sdl` 的显示链路死锁，症状是**画面永久冻结，但游戏线程仍在满速渲染**：

@@ -221,6 +221,69 @@ def stale_display_pids(root='/proc'):
     return []
 
 
+def overlay_health():
+    """Report whether the Houdini translation layer is actually inside Android.
+
+    Waydroid mounts `/var/lib/waydroid/overlay` over the rootfs so files the
+    vendor image lacks -- notably `libhoudini.so`, the ARM translator -- become
+    visible. When that mount fails, `images.py` silently rewrites
+    `mount_overlays = False` in `waydroid.cfg`, and every later launch starts the
+    container *without* Houdini. The game then dies at startup with
+
+        UnsatisfiedLinkError: dlopen failed: ".../lib/arm64/libtersafe2.so"
+        is for EM_AARCH64 (183) instead of EM_X86_64 (62)
+
+    which reaches the user as a black screen with no visible dialog.
+
+    Two stale pieces of overlayfs metadata cause that mount to fail, both left by
+    an earlier aborted session: `trusted.overlay.origin` on `overlay_rw/*` points
+    at a file handle that no longer resolves (`failed to verify upper root
+    origin`, ESTALE), and `index/` under `overlay_work/*` caches inode numbers
+    from that dead upper (`failed to verify index dir 'upper' xattr`). Deleting
+    both lets the stock mount options work again -- no `index=off` needed.
+    """
+    cfg = Path('/var/lib/waydroid/waydroid.cfg')
+    enabled = cfg.exists() and 'mount_overlays = True' in cfg.read_text()
+    # Read the overlay source on the host and the live mount table: both are
+    # world-readable, so this needs no root and no running container.
+    source = Path('/var/lib/waydroid/overlay/system/lib64/libhoudini.so')
+    mounted = sum(1 for ln in run(['mount'], timeout=10, check=False).splitlines()
+                  if 'overlay' in ln and 'waydroid' in ln)
+    # The vendor image has no libhoudini.so of its own -- it only ever arrives
+    # through the overlay, so both signals have to agree for the game to start.
+    houdini = source.exists() and mounted > 0
+    stale = []
+    for name in ('system', 'vendor'):
+        if (Path('/var/lib/waydroid/overlay_rw') / name).exists():
+            stale.append(name)
+    if houdini:
+        message = 'Houdini 已挂载，ARM 转译正常'
+    elif not enabled:
+        message = ('mount_overlays 被自动关成了 False：overlay 挂载失败，'
+                   '容器里没有 libhoudini.so，游戏会在启动时黑屏崩溃')
+    else:
+        message = 'overlay 已启用但容器里没有 libhoudini.so，请重启 Waydroid 会话'
+    return {'houdini': houdini, 'mount_overlays': enabled,
+            'overlay_mounts': mounted, 'source_present': source.exists(),
+            'message': message}
+
+
+def overlay_repair_commands():
+    """Shell commands that clear the stale overlayfs metadata (root required)."""
+    return [
+        'sudo sed -i "s/^mount_overlays = False/mount_overlays = True/" '
+        '/var/lib/waydroid/waydroid.cfg',
+        *[f'sudo setfattr -x {attr} /var/lib/waydroid/overlay_rw/{name}'
+          for name in ('system', 'vendor')
+          for attr in ('trusted.overlay.origin', 'trusted.overlay.uuid')],
+        'sudo rm -rf /var/lib/waydroid/overlay_work/system '
+        '/var/lib/waydroid/overlay_work/vendor',
+        'sudo mkdir -p /var/lib/waydroid/overlay_work/system '
+        '/var/lib/waydroid/overlay_work/vendor',
+        'waydroid session stop && waydroid session start',
+    ]
+
+
 def waydroid_status():
     text = run(['waydroid', 'status'], timeout=8, check=False)
     parsed = {}
@@ -348,16 +411,24 @@ def mute_waydroid():
 def game_start(focus=True):
     # A muted start keeps an unattended queue from blasting the room.
     audio = mute_waydroid()
+    # Without Houdini the game dies inside loadLibrary and leaves a black screen
+    # with no dialog, so refuse to launch and say what to fix instead.
+    overlay = overlay_health()
+    if not overlay['houdini']:
+        raise RuntimeError(
+            'Waydroid 的 overlay 没挂上，容器里缺少 libhoudini.so，游戏会黑屏。'
+            '先运行：\n  ' + '\n  '.join(overlay_repair_commands()))
     # Avoid invoking the launcher again: its second-instance behavior changes focus.
     window = next((w for w in niri_windows() if w.get('app_id') == 'gamescope' and 'Weston Compositor' in w.get('title', '')), None)
     if window:
         if focus:
             run(['niri', 'msg', 'action', 'focus-window', '--id', str(window['id'])])
-        return {'message': 'Waydroid HUD 已运行', 'audio': audio}
+        return {'message': 'Waydroid HUD 已运行', 'audio': audio, 'overlay': overlay}
     launcher = Path(settings()['hud_launcher'])
     if not launcher.is_file():
         raise RuntimeError(f'找不到启动器：{launcher}')
-    return {'message': '正在启动明日方舟与 HUD', 'unit': launch([str(launcher)], 'waydroid'), 'audio': audio}
+    return {'message': '正在启动明日方舟与 HUD', 'unit': launch([str(launcher)], 'waydroid'),
+            'audio': audio, 'overlay': overlay}
 
 
 def maa_start(focus=True):
@@ -832,7 +903,8 @@ def main():
     p.add_argument('action', choices=['status', 'preview', 'benchmark', 'game-start', 'maa-start',
                                      'game-stop', 'capture-on', 'capture-off', 'scheduler-on',
                                      'scheduler-off', 'sync', 'prepare', 'remind', 'watch',
-                                     'logs', 'config-folder'])
+                                     'logs', 'config-folder',
+                                       'overlay-health'])
     p.add_argument('--slot', type=int, default=0)
     p.add_argument('--dry-run', action='store_true')
     a = p.parse_args()
@@ -852,7 +924,9 @@ def main():
                    'remind': lambda: remind(a.slot),
                    'game-stop': lambda: {'message': run(['waydroid', 'session', 'stop'], timeout=40) or 'Waydroid 已停止'},
                    'logs': lambda: {'text': run(['journalctl', '--user', '-u', PREFIX+'*', '-u', 'waydroid-mumu-capture.service', '-n', '60', '--no-pager'], check=False)},
-                   'config-folder': lambda: {'unit': launch(['xdg-open', str(Path(settings()['maa_dir'])/'config')], 'folder')}}
+                   'config-folder': lambda: {'unit': launch(['xdg-open', str(Path(settings()['maa_dir'])/'config')], 'folder')},
+                   'overlay-health': lambda: {**overlay_health(), 'repair_commands': overlay_repair_commands()}}
+
         print(json.dumps({'ok': True, 'data': actions[a.action]()}, ensure_ascii=False))
     except Exception as e:
         print(json.dumps({'ok': False, 'error': str(e)}, ensure_ascii=False))
