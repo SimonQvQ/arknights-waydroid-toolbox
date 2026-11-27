@@ -456,7 +456,41 @@ def mute_waydroid():
     return {'muted': muted, 'message': f'已静音 Waydroid 音频流 {",".join(muted)}'}
 
 
+
+def hud_units():
+    """Still-active HUD units, newest last."""
+    out = run(['systemctl', '--user', 'list-units', '--all', '--no-legend',
+               f'{PREFIX}app-waydroid-*'], check=False)
+    names = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].startswith(PREFIX) and parts[2] not in ('inactive', 'failed'):
+            names.append(parts[0])
+    return names
+
+
+def wait_for_hud_exit(timeout=45):
+    """Block until no HUD unit is still tearing down.
+
+    `waydroid session stop` returns as soon as the session is asked to stop, but
+    the HUD unit wrapping it keeps running for a while afterwards. Launching the
+    next start into that window makes the new unit collide with the old one: the
+    old one is killed mid-teardown and the new one exits without ever writing to
+    the launch log, leaving a stopped session and an unmounted rootfs. Waiting
+    here turns that race into an ordinary sequential start.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not hud_units():
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def game_start(focus=True):
+    # A previous stop may still be tearing its HUD unit down. Starting into that
+    # window kills the old unit mid-teardown and the new one never comes up.
+    wait_for_hud_exit()
     # A muted start keeps an unattended queue from blasting the room.
     audio = mute_waydroid()
     # Without Houdini the game dies inside loadLibrary and leaves a black screen

@@ -376,7 +376,8 @@ class OverlayTests(unittest.TestCase):
         # A running session with no Houdini is the black-screen case: refuse.
         broken = {'houdini': False, 'mount_overlays': True, 'overlay_mounts': 0,
                   'source_present': True, 'message': 'x'}
-        with patch.object(toolbox, 'mute_waydroid', lambda: {'muted': [], 'message': ''}), \
+        with patch.object(toolbox, 'wait_for_hud_exit', lambda *a, **k: True), \
+             patch.object(toolbox, 'mute_waydroid', lambda: {'muted': [], 'message': ''}), \
              patch.object(toolbox, 'overlay_health', lambda: broken), \
              patch.object(toolbox, 'waydroid_status', lambda: {'Session': 'RUNNING'}), \
              patch.object(toolbox, 'niri_windows', lambda: []):
@@ -390,13 +391,59 @@ class OverlayTests(unittest.TestCase):
         # it here would refuse every cold start forever.
         cold = {'houdini': False, 'mount_overlays': True, 'overlay_mounts': 0,
                 'source_present': True, 'message': 'x'}
-        with patch.object(toolbox, 'mute_waydroid', lambda: {'muted': [], 'message': ''}), \
+        with patch.object(toolbox, 'wait_for_hud_exit', lambda *a, **k: True), \
+             patch.object(toolbox, 'mute_waydroid', lambda: {'muted': [], 'message': ''}), \
              patch.object(toolbox, 'overlay_health', lambda: cold), \
              patch.object(toolbox, 'waydroid_status', lambda: {'Session': 'STOPPED'}), \
              patch.object(toolbox, 'niri_windows', lambda: []), \
              patch.object(toolbox, 'launch', lambda *a, **k: 'unit'):
             result = toolbox.game_start()
         self.assertIn('unit', result)
+
+
+class HudExitWaitTests(unittest.TestCase):
+    """A stop returns before its HUD unit has finished tearing down."""
+
+    def test_returns_immediately_when_no_unit_is_left(self):
+        with patch.object(toolbox, 'hud_units', lambda: []):
+            self.assertTrue(toolbox.wait_for_hud_exit(timeout=5))
+
+    def test_waits_until_the_last_unit_disappears(self):
+        # The old unit lingers for two polls; the start must not race past it.
+        seen = []
+        states = [['arknights-toolbox-app-waydroid-1.service'],
+                  ['arknights-toolbox-app-waydroid-1.service'],
+                  []]
+
+        def units():
+            seen.append(1)
+            return states[min(len(seen) - 1, len(states) - 1)]
+
+        with patch.object(toolbox, 'hud_units', units), \
+             patch.object(toolbox.time, 'sleep', lambda _s: None):
+            self.assertTrue(toolbox.wait_for_hud_exit(timeout=30))
+        self.assertGreaterEqual(len(seen), 3)
+
+    def test_gives_up_instead_of_hanging_forever(self):
+        # A clock that advances on every read, so the deadline is reachable.
+        # Pinning time to a constant would spin forever instead of returning.
+        ticks = iter(range(1000, 2000))
+        with patch.object(toolbox, 'hud_units', lambda: ['arknights-toolbox-app-waydroid-1.service']), \
+             patch.object(toolbox.time, 'sleep', lambda _s: None), \
+             patch.object(toolbox.time, 'time', lambda: float(next(ticks))):
+            self.assertFalse(toolbox.wait_for_hud_exit(timeout=5))
+
+    def test_failed_and_inactive_units_do_not_count(self):
+        listing = ('arknights-toolbox-app-waydroid-1.service loaded failed failed x\n'
+                   'arknights-toolbox-app-waydroid-2.service loaded inactive dead x\n')
+        with patch.object(toolbox, 'run', lambda *a, **k: listing):
+            self.assertEqual(toolbox.hud_units(), [])
+
+    def test_active_unit_is_reported(self):
+        listing = 'arknights-toolbox-app-waydroid-3.service loaded active running x\n'
+        with patch.object(toolbox, 'run', lambda *a, **k: listing):
+            self.assertEqual(toolbox.hud_units(),
+                             ['arknights-toolbox-app-waydroid-3.service'])
 
 
 if __name__ == '__main__':
