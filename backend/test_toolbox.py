@@ -373,14 +373,30 @@ class OverlayTests(unittest.TestCase):
             self.assertIn(expected, commands)
 
     def test_game_start_refuses_without_houdini(self):
+        # A running session with no Houdini is the black-screen case: refuse.
         broken = {'houdini': False, 'mount_overlays': True, 'overlay_mounts': 0,
                   'source_present': True, 'message': 'x'}
         with patch.object(toolbox, 'mute_waydroid', lambda: {'muted': [], 'message': ''}), \
              patch.object(toolbox, 'overlay_health', lambda: broken), \
+             patch.object(toolbox, 'waydroid_status', lambda: {'Session': 'RUNNING'}), \
              patch.object(toolbox, 'niri_windows', lambda: []):
             with self.assertRaises(RuntimeError) as caught:
                 toolbox.game_start()
         self.assertIn('libhoudini', str(caught.exception))
+
+    def test_game_start_allows_cold_start(self):
+        # On a stopped session the overlay cannot be mounted yet, so the missing
+        # Houdini says nothing about whether the launch will be broken. Gating on
+        # it here would refuse every cold start forever.
+        cold = {'houdini': False, 'mount_overlays': True, 'overlay_mounts': 0,
+                'source_present': True, 'message': 'x'}
+        with patch.object(toolbox, 'mute_waydroid', lambda: {'muted': [], 'message': ''}), \
+             patch.object(toolbox, 'overlay_health', lambda: cold), \
+             patch.object(toolbox, 'waydroid_status', lambda: {'Session': 'STOPPED'}), \
+             patch.object(toolbox, 'niri_windows', lambda: []), \
+             patch.object(toolbox, 'launch', lambda *a, **k: 'unit'):
+            result = toolbox.game_start()
+        self.assertIn('unit', result)
 
 
 if __name__ == '__main__':

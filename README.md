@@ -210,6 +210,36 @@ $ waydroid session stop && waydroid session start
 普通 `kill` 无效，要用 `sudo kill -9`；它残留时会占住会话，让新启动一直停在
 `Session: STOPPED`。
 
+## 每次重启后黑屏：三个连锁故障
+
+`game-stop` 之后连着三件事会同时发生，只看第一件会误判：
+
+1. **overlay xattr 残留。** `trusted.overlay.origin` / `uuid` 指向已经失效的文件
+   句柄，`overlay_work/*/index` 还缓存着旧 inode。下次启动 overlayfs 拒绝挂载，
+   `images.py` 把 `mount_overlays` 悄悄改成 `False`，Houdini 随之消失。
+2. **网桥被拆。** 会话一停 `waydroid0` 就没了。下次启动 LXC 报
+   `Failed to attach veth to bridge waydroid0`，容器根本起不来。
+3. **rootfs 只剩 2 项。** 系统镜像没挂回去，容器里连 `/system` 都没有。
+
+三件事任意一件都会表现成黑屏，而且都不会报错给用户。
+
+`game-start` 在冷启动时会先跑 `repair_overlay_metadata()` 和
+`ensure_waydroid_network()`，把 1、2 清掉再拉起会话，所以正常路径不用再手动修。
+仍然黑屏时按顺序自查：
+
+```console
+python3 backend/toolbox.py overlay-health   # houdini 必须是 true
+ip link show waydroid0                      # 必须存在
+ls /var/lib/waydroid/rootfs | wc -l         # 远多于 2
+```
+
+`overlay-health` 的判据是「host 侧有 `libhoudini.so`」且「mount 里有 overlay 行」，
+两者都为真才会报 `houdini: true`——只看文件存在会把没挂上的情况误判为正常。
+
+> 冷启动时 `overlay_mounts` 必然是 0，因为挂载只存在于运行中的会话里。所以
+> `game_start()` 只在**会话已经运行**时才用 Houdini 做启动前拦截，否则会陷入
+> 「没挂载 → 拒绝启动 → 永远没机会挂载」的死循环。
+
 ## Mesa 26.2.6 的 i915 dma-buf 死锁
 
 2026-11-08 的 `mesa 26.2.5-1 → 26.2.6-1` 升级会让 `gamescope --backend sdl` 的显示链路死锁，症状是**画面永久冻结，但游戏线程仍在满速渲染**：

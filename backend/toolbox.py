@@ -284,6 +284,54 @@ def overlay_repair_commands():
     ]
 
 
+
+def repair_overlay_metadata():
+    """Clear the overlayfs metadata that a previous session left behind.
+
+    A stopped session leaves `trusted.overlay.origin`/`uuid` on `overlay_rw/*`
+    pointing at file handles that no longer resolve, plus stale `index/` entries
+    under `overlay_work/*`. On the next start overlayfs refuses to mount, and
+    `images.py` silently rewrites `mount_overlays = False`, which is what makes
+    the game launch to a black screen. The daemon runs as root, so no sudo.
+
+    Returns the names it repaired, for logging.
+    """
+    repaired = []
+    rw = Path('/var/lib/waydroid/overlay_rw')
+    work = Path('/var/lib/waydroid/overlay_work')
+    for name in ('system', 'vendor'):
+        if not (rw / name).exists():
+            continue
+        for attr in ('trusted.overlay.origin', 'trusted.overlay.uuid',
+                     'trusted.overlay.impure'):
+            run(['setfattr', '-x', attr, str(rw / name)], timeout=10, check=False)
+        # The work dir caches inode numbers from the dead upper layer.
+        run(['rm', '-rf', str(work / name)], timeout=15, check=False)
+        run(['mkdir', '-p', str(work / name)], timeout=10, check=False)
+        repaired.append(name)
+    cfg = Path('/var/lib/waydroid/waydroid.cfg')
+    if cfg.exists() and 'mount_overlays = False' in cfg.read_text():
+        cfg.write_text(cfg.read_text().replace('mount_overlays = False',
+                                               'mount_overlays = True'))
+        repaired.append('mount_overlays')
+    return repaired
+
+
+def ensure_waydroid_network():
+    """Bring up the bridge the container needs.
+
+    Stopping a session tears `waydroid0` down. If the next start does not find
+    it, LXC fails with `Failed to attach veth to bridge waydroid0` and the
+    container never comes up -- which surfaces as an unreachable device and a
+    black screen. The helper script is idempotent.
+    """
+    if run(['ip', 'link', 'show', 'waydroid0'], timeout=8, check=False).strip():
+        return False
+    run(['/usr/lib/waydroid/data/scripts/waydroid-net.sh', 'start'],
+        timeout=30, check=False)
+    return True
+
+
 def waydroid_status():
     text = run(['waydroid', 'status'], timeout=8, check=False)
     parsed = {}
@@ -413,8 +461,18 @@ def game_start(focus=True):
     audio = mute_waydroid()
     # Without Houdini the game dies inside loadLibrary and leaves a black screen
     # with no dialog, so refuse to launch and say what to fix instead.
+    # A stopped session leaves stale overlayfs metadata behind and tears down the
+    # bridge. Both make the *next* start fail, so clear them before launching;
+    # otherwise every restart lands on the black screen again.
+    session = waydroid_status().get('Session', '')
+    if session not in ('RUNNING', 'FROZEN'):
+        repaired = repair_overlay_metadata()
+        ensure_waydroid_network()
     overlay = overlay_health()
-    if not overlay['houdini']:
+    # Only a *running* session can have the overlay mounted, so on a cold start
+    # this check would always fail and refuse to ever launch anything. Gate on
+    # the session state: stopped means the mounts simply do not exist yet.
+    if session in ('RUNNING', 'FROZEN') and not overlay['houdini']:
         raise RuntimeError(
             'Waydroid 的 overlay 没挂上，容器里缺少 libhoudini.so，游戏会黑屏。'
             '先运行：\n  ' + '\n  '.join(overlay_repair_commands()))
